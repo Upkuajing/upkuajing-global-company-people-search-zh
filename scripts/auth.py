@@ -4,37 +4,156 @@
 提供 API 密钥申请、充值等功能。
 """
 import argparse
-import json
 import os
 import sys
 from common import print_json_output, make_request, API_KEY_ENV, UPKUAJING_ENV_FILE, UPKUAJING_DIR, SKILL_BASE_DIR
+
+
+ACCOUNT_CENTER_URL = "https://developer.upkuajing.com/account/"
+RECHARGE_CENTER_URL = "https://developer.upkuajing.com/recharge.html"
+
+
+def mask_api_key(api_key: str) -> str:
+    """返回可安全展示的 API Key 脱敏值。"""
+    if len(api_key) <= 8:
+        return "*" * len(api_key)
+    return f"{api_key[:4]}...{api_key[-4:]}"
+
+
+def get_local_api_key():
+    """检测本地 API Key，并返回 (key, source)。此函数不发起网络请求。"""
+    env_key = os.environ.get(API_KEY_ENV, '').strip()
+    if env_key:
+        return env_key, 'environment'
+
+    if UPKUAJING_ENV_FILE.exists():
+        try:
+            with open(UPKUAJING_ENV_FILE, 'r', encoding='utf-8') as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith('#') or '=' not in line:
+                        continue
+                    key, value = line.split('=', 1)
+                    if key.strip() == API_KEY_ENV and value.strip():
+                        return value.strip(), str(UPKUAJING_ENV_FILE)
+        except IOError:
+            pass
+
+    return None, None
+
+
+def normalize_balance(value) -> int:
+    """将服务端返回的分钱余额转换为整数，异常值按 0 处理。"""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def format_account_status(data: dict) -> dict:
+    """格式化绑定状态、双余额和扣款顺序，供 Agent 直接向用户说明。"""
+    org_phone = data.get('orgPhone', '')
+    user_id = data.get('userId') or data.get('user_id')
+    api_balance = normalize_balance(data.get('apiBalance', 0))
+    org_balance = normalize_balance(data.get('orgBalance', 0))
+    is_bound = bool(user_id or org_phone)
+
+    if is_bound:
+        deduction_order = ['API余额', '跨境魔方账号余额']
+        if api_balance > 0 and org_balance > 0:
+            balance_message = (
+                f"当前API余额为{api_balance}分钱，跨境魔方账号余额为{org_balance}分钱。"
+                "查询费用会先从API余额扣除，API余额不足后再从跨境魔方账号余额扣除。"
+            )
+            needs_recharge = False
+        elif api_balance <= 0 and org_balance > 0:
+            balance_message = (
+                f"当前API余额为0分钱，跨境魔方账号余额为{org_balance}分钱。"
+                "无需仅因API余额为0而充值，后续查询费用会从跨境魔方账号余额扣除。"
+            )
+            needs_recharge = False
+        elif api_balance > 0:
+            balance_message = (
+                f"当前API余额为{api_balance}分钱，跨境魔方账号余额为0分钱。"
+                "查询费用会先从API余额扣除；API余额用尽后需要充值。"
+            )
+            needs_recharge = False
+        else:
+            balance_message = "当前API余额和跨境魔方账号余额均为0分钱，需要充值后才能执行收费查询。"
+            needs_recharge = True
+    else:
+        deduction_order = ['API余额']
+        if api_balance > 0:
+            balance_message = f"当前独立API Key余额为{api_balance}分钱，查询费用只从API余额扣除。"
+            needs_recharge = False
+        else:
+            balance_message = "当前独立API Key余额为0分钱，需要充值后才能执行收费查询。"
+            needs_recharge = True
+
+    return {
+        'isBoundToUpKuaJingAccount': is_bound,
+        'bindingStatus': '已绑定跨境魔方账号' if is_bound else '未绑定跨境魔方账号',
+        'userId': user_id or '',
+        'orgPhone': org_phone,
+        'apiAccount': data.get('apiAccount', ''),
+        'apiBalanceFen': api_balance,
+        'orgBalanceFen': org_balance,
+        'usableBalanceFen': api_balance + org_balance if is_bound else api_balance,
+        'deductionOrder': deduction_order,
+        'needsRecharge': needs_recharge,
+        'balanceMessage': balance_message,
+        'bindingUrl': ACCOUNT_CENTER_URL,
+        'rechargeUrl': RECHARGE_CENTER_URL,
+    }
+
+
+def key_status() -> dict:
+    """检测本地 API Key，并在存在时查询有效性、绑定状态和双余额。"""
+    api_key, source = get_local_api_key()
+    if not api_key:
+        return {
+            'hasApiKey': False,
+            'apiKeyValid': False,
+            'message': '未检测到本地API Key。',
+            'bindingUrl': ACCOUNT_CENTER_URL,
+        }
+
+    base_result = {
+        'hasApiKey': True,
+        'maskedApiKey': mask_api_key(api_key),
+        'apiKeySource': source,
+    }
+    response = make_request('/agent/auth/info', {}, api_key=api_key)
+    if response.get('code') != 0:
+        base_result.update({
+            'apiKeyValid': False,
+            'message': f"检测到本地API Key，但验证失败：{response.get('msg', '未知错误')}。",
+            'bindingUrl': ACCOUNT_CENTER_URL,
+        })
+        return base_result
+
+    base_result.update({
+        'apiKeyValid': True,
+        'message': '已检测到有效的本地API Key。',
+    })
+    base_result.update(format_account_status(response.get('data', {})))
+    return base_result
 
 
 def new_key() -> dict:
     """
     申请新的 API 密钥。
     """
-    # 检查是否已存在 .env 文件和 API key
     env_file = UPKUAJING_ENV_FILE
-
-    if env_file.exists():
-        # 读取现有的 .env 文件
-        try:
-            with open(env_file, 'r', encoding='utf-8') as f:
-                content = f.read()
-                # 检查是否已有 API key
-                for line in content.splitlines():
-                    line = line.strip()
-                    if line.startswith(f'{API_KEY_ENV}='):
-                        existing_key = line.split('=', 1)[1].strip()
-                        if existing_key:
-                            return {
-                                "success": False,
-                                "message": f"错误：{env_file} 中已存在API密钥（{existing_key[:10]}...）。\n如需重新申请，请先删除文件中的 {API_KEY_ENV} 后再运行此命令。",
-                                "envFilePath": str(env_file)
-                            }
-        except IOError:
-            pass  # 如果读取失败，继续执行
+    existing_key, source = get_local_api_key()
+    if existing_key:
+        return {
+            "success": False,
+            "hasApiKey": True,
+            "maskedApiKey": mask_api_key(existing_key),
+            "message": f"已检测到本地API密钥（{mask_api_key(existing_key)}），来源：{source}。请先使用 --key_status 检查现有密钥。",
+            "envFilePath": str(env_file)
+        }
 
     # 不需要认证申请新密钥
     response = make_request('/agent/auth/create', {}, require_auth=False)
@@ -71,6 +190,7 @@ def new_key() -> dict:
     try:
         with open(env_file, 'w', encoding='utf-8') as f:
             f.write(f"{API_KEY_ENV}={api_key}\n")
+        os.chmod(env_file, 0o600)
     except IOError as e:
         return {
             "success": False,
@@ -81,8 +201,12 @@ def new_key() -> dict:
     # 返回成功结果
     return {
         "success": True,
-        "message": f"API密钥申请成功！密钥已保存到：{env_file}\n请妥善保管密钥，请勿泄露给他人。",
-        "envFilePath": str(env_file)
+        "hasApiKey": True,
+        "maskedApiKey": mask_api_key(api_key),
+        "message": f"API密钥申请成功，已保存到：{env_file}。请勿在对话中公开完整密钥。",
+        "envFilePath": str(env_file),
+        "bindingUrl": ACCOUNT_CENTER_URL,
+        "nextStep": "如果用户已有跨境魔方账号，请打开 bindingUrl，在账户中心的 API Key 管理中完成绑定，然后运行 --key_status 复查。"
     }
 
 
@@ -90,26 +214,7 @@ def account_info() -> dict:
     """
     获取账户信息并格式化返回
     """
-    response = make_request('/agent/auth/info', {})
-
-    if response.get('code') != 0:
-        return response
-
-    # 提取数据
-    data = response.get('data', {})
-
-    # 格式化余额信息（单位：分钱）
-    org_balance = data.get('orgBalance', 0)
-    api_balance = data.get('apiBalance', 0)
-
-    result = {
-        '跨境魔方账号': data.get('orgPhone', ''),
-        '跨境魔方账号余额': f'{org_balance}分钱',
-        '跨境魔方开放平台账号': data.get('apiAccount', ''),
-        '跨境魔方开放平台账号余额': f'{api_balance}分钱'
-    }
-
-    return result
+    return key_status()
 
 
 def new_rec_order() -> dict:
@@ -144,6 +249,11 @@ def main():
         help='获取当前账户信息'
     )
     parser.add_argument(
+        '--key_status',
+        action='store_true',
+        help='检测本地API Key、绑定状态、API余额和跨境魔方账号余额'
+    )
+    parser.add_argument(
         '--new_rec_order',
         action='store_true',
         help='创建充值订单'
@@ -160,13 +270,14 @@ def main():
     action_count = sum([
         args.new_key,
         args.account_info,
+        args.key_status,
         args.new_rec_order,
         args.price_info
     ])
 
     if action_count == 0:
         print("错误：请指定要执行的操作", file=sys.stderr)
-        print("可用操作：--new_key, --account_info, --new_rec_order, --price_info", file=sys.stderr)
+        print("可用操作：--new_key, --key_status, --account_info, --new_rec_order, --price_info", file=sys.stderr)
         sys.exit(1)
 
     if action_count > 1:
@@ -176,10 +287,9 @@ def main():
     # 执行相应的操作
     if args.new_key:
         result = new_key()
-        # new_key 返回的是格式化的结果，直接打印
-        print(result.get('message', json.dumps(result, ensure_ascii=False, indent=2)))
+        print_json_output(result)
 
-    elif args.account_info:
+    elif args.account_info or args.key_status:
         result = account_info()
         print_json_output(result)
 
