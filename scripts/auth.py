@@ -6,7 +6,10 @@
 import argparse
 import os
 import sys
-from common import print_json_output, make_request, API_KEY_ENV, UPKUAJING_ENV_FILE, UPKUAJING_DIR, SKILL_BASE_DIR
+from common import (
+    print_json_output, make_request, API_KEY_ENV, UPKUAJING_ENV_FILE, UPKUAJING_DIR, SKILL_BASE_DIR,
+    normalize_plan_windows, format_plan_time
+)
 
 
 ACCOUNT_CENTER_URL = "https://developer.upkuajing.com/account/"
@@ -90,6 +93,21 @@ def format_account_status(data: dict) -> dict:
             balance_message = "当前独立API Key余额为0分钱，需要充值后才能执行收费查询。"
             needs_recharge = True
 
+    plan = data.get('plan')
+    if isinstance(plan, dict):
+        plan_available = None if plan.get('available') is None else plan.get('available') in (1, True, '1')
+        if plan_available is True:
+            plan_message = '当前套餐可用'
+        elif plan_available is False:
+            plan_message = '当前无有效套餐'
+        else:
+            plan_message = '套餐状态未知（接口未返回 available）'
+        plan_detail = plan
+    else:
+        plan_available = None
+        plan_message = '接口未返回套餐信息，可用 auth.py --plan_quota 查询额度'
+        plan_detail = {}
+
     return {
         'isBoundToUpKuaJingAccount': is_bound,
         'bindingStatus': '已绑定跨境魔方账号' if is_bound else '未绑定跨境魔方账号',
@@ -102,6 +120,9 @@ def format_account_status(data: dict) -> dict:
         'deductionOrder': deduction_order,
         'needsRecharge': needs_recharge,
         'balanceMessage': balance_message,
+        'planAvailable': plan_available,
+        'planMessage': plan_message,
+        'plan': plan_detail,
         'bindingUrl': ACCOUNT_CENTER_URL,
         'rechargeUrl': RECHARGE_CENTER_URL,
     }
@@ -217,6 +238,52 @@ def account_info() -> dict:
     return key_status()
 
 
+def plan_quota() -> dict:
+    """
+    查询当前账号的套餐额度用量（POST /agent/plan/quota）。
+    """
+    response = make_request('/agent/plan/quota', {})
+
+    if response.get('code') != 0:
+        return response
+
+    data = response.get('data')
+    if not isinstance(data, dict):
+        data = {}
+    available = data.get('available')
+    windows = []
+    for window in normalize_plan_windows(data.get('windows')):
+        windows.append({
+            'window': window.get('window'),
+            'capability': window.get('capability'),
+            'quotaType': window.get('quotaType'),
+            'limit': window.get('limit'),
+            'used': window.get('used'),
+            'remaining': window.get('remaining'),
+            'resetsAt': window.get('resetsAt'),
+            'resetsAtText': format_plan_time(window.get('resetsAt'))
+        })
+
+    return {
+        'available': available,
+        'availableText': (
+            '套餐状态未知' if available is None
+            else ('套餐可用' if available in (1, True, '1') else '无可用套餐')
+        ),
+        'windows': windows,
+        'guidance': '目标窗口 remaining=0 时套餐调用会返回额度不足；'
+                    '可改用余额（设置 UPKUAJING_PLAN_MODE=1）或查看 --plan_config 升级档位',
+        'requestId': response.get('requestId')
+    }
+
+
+def plan_config() -> dict:
+    """
+    查询各套餐档位的额度上限（POST /agent/plan/config，免鉴权）。
+    """
+    return make_request('/agent/plan/config', {}, require_auth=False)
+
+
 def new_rec_order() -> dict:
     """
     创建充值订单，返回支付地址
@@ -264,6 +331,17 @@ def main():
         help='获取开放平台接口定价信息'
     )
 
+    parser.add_argument(
+        '--plan_quota',
+        action='store_true',
+        help='查询当前账号的套餐额度用量'
+    )
+    parser.add_argument(
+        '--plan_config',
+        action='store_true',
+        help='查询各套餐档位的额度上限（免鉴权）'
+    )
+
     args = parser.parse_args()
 
     # 验证至少指定一个操作
@@ -272,12 +350,14 @@ def main():
         args.account_info,
         args.key_status,
         args.new_rec_order,
-        args.price_info
+        args.price_info,
+        args.plan_quota,
+        args.plan_config,
     ])
 
     if action_count == 0:
         print("错误：请指定要执行的操作", file=sys.stderr)
-        print("可用操作：--new_key, --key_status, --account_info, --new_rec_order, --price_info", file=sys.stderr)
+        print("可用操作：--new_key, --key_status, --account_info, --new_rec_order, --price_info, --plan_quota, --plan_config", file=sys.stderr)
         sys.exit(1)
 
     if action_count > 1:
@@ -299,6 +379,14 @@ def main():
 
     elif args.price_info:
         result = price_info()
+        print_json_output(result)
+
+    elif args.plan_quota:
+        result = plan_quota()
+        print_json_output(result)
+
+    elif args.plan_config:
+        result = plan_config()
         print_json_output(result)
 
 
